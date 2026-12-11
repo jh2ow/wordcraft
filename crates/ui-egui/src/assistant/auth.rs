@@ -61,9 +61,24 @@ pub fn find_ant() -> Option<PathBuf> {
     dirs.into_iter().map(|d| d.join(name)).find(|p| p.is_file())
 }
 
+/// A command for `program` that, on Windows, opens no console window of its own: the app is a
+/// windowed program, and every helper it starts would otherwise flash a black window.
+pub(super) fn command(program: impl AsRef<std::ffi::OsStr>) -> Command {
+    let cmd = Command::new(program);
+    #[cfg(windows)]
+    let cmd = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = cmd;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    };
+    cmd
+}
+
 /// A fresh access token of the signed-in profile.
 pub fn access_token(ant: &Path) -> Result<String, String> {
-    let out = Command::new(ant)
+    let out = command(ant)
         .args(["auth", "print-credentials", "--access-token"])
         .stdin(Stdio::null())
         .output()
@@ -134,7 +149,7 @@ pub fn login(ant: &Path, ctx: &egui::Context) -> Receiver<Login> {
 }
 
 fn run_login(ant: &Path, tx: &Sender<Login>, ctx: &egui::Context) -> Result<(), String> {
-    let mut child = Command::new(ant)
+    let mut child = command(ant)
         .args(["auth", "login", "--no-browser", "--callback-port", CALLBACK_PORT])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

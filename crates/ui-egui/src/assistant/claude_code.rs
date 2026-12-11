@@ -93,7 +93,7 @@ pub fn check_account(claude: &Path, ctx: &egui::Context) -> Receiver<Result<Acco
     let (ctx, lang) = (ctx.clone(), crate::i18n::current());
     let job = move || {
         crate::i18n::apply_language(lang);
-        let mut cmd = Command::new(&claude);
+        let mut cmd = super::auth::command(&claude);
         cmd.args(["auth", "status", "--json"]).stdin(Stdio::null());
         clean_env(&mut cmd);
         let r = cmd.output().map_err(|e| couldnt_start(&e)).and_then(|o| parse_account(&String::from_utf8_lossy(&o.stdout)));
@@ -143,7 +143,7 @@ impl SignInJob {
 /// Starts `claude auth login`: Claude Code opens the Claude sign-in page in the browser; the
 /// person signs in with their own account and comes back.
 pub fn sign_in(claude: &Path, ctx: &egui::Context) -> Result<SignInJob, String> {
-    let mut cmd = Command::new(claude);
+    let mut cmd = super::auth::command(claude);
     cmd.args(["auth", "login", "--claudeai"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
     clean_env(&mut cmd);
     let mut child = cmd.spawn().map_err(|e| couldnt_start(&e))?;
@@ -197,7 +197,7 @@ pub fn sign_in(claude: &Path, ctx: &egui::Context) -> Result<SignInJob, String> 
 
 /// Signs Claude Code out on this computer, so someone else can sign in.
 pub fn sign_out(claude: &Path) -> Result<(), String> {
-    let mut cmd = Command::new(claude);
+    let mut cmd = super::auth::command(claude);
     cmd.args(["auth", "logout"]).stdin(Stdio::null());
     clean_env(&mut cmd);
     let o = cmd.output().map_err(|e| couldnt_start(&e))?;
@@ -270,7 +270,7 @@ pub fn run_turn(turn: Turn, runner: ToolRunner, emit: &dyn Fn(Out)) -> Result<Op
 }
 
 fn run_claude(turn: &Turn, config: &Path, emit: &dyn Fn(Out)) -> Result<Option<String>, String> {
-    let mut cmd = Command::new(&turn.claude);
+    let mut cmd = super::auth::command(&turn.claude);
     clean_env(&mut cmd);
     cmd.args(["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--strict-mcp-config", "--tools", ""])
         .arg("--mcp-config")
