@@ -462,13 +462,14 @@ impl Assistant {
 
     /// Starts a turn with the person's message and the files attached in the pane. When it can't
     /// start, the files stay attached and the reason is shown; the error says why.
-    pub fn send(&mut self, ctx: &egui::Context, text: String) -> Result<(), String> {
+    /// `origin` is the window or document the turn works on: the one in front when it starts.
+    pub fn send(&mut self, ctx: &egui::Context, text: String, origin: Option<u64>) -> Result<(), String> {
         let text = text.trim().to_string();
         if (text.is_empty() && self.pending.is_empty()) || self.busy() {
             return Err("Nothing to send.".into());
         }
         let files = std::mem::take(&mut self.pending);
-        let started = self.start_turn(ctx, &text, &files);
+        let started = self.start_turn(ctx, &text, &files, origin);
         if let Err(e) = &started {
             self.pending = files;
             self.transcript.push(Entry::Notice(e.clone()));
@@ -479,7 +480,7 @@ impl Assistant {
 
     /// Starts a turn with `text` and `files`. The message joins the conversation only once its
     /// thread runs; otherwise nothing changes and the error says why.
-    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment]) -> Result<(), String> {
+    fn start_turn(&mut self, ctx: &egui::Context, text: &str, files: &[attach::Attachment], origin: Option<u64>) -> Result<(), String> {
         if self.busy() {
             return Err(tl!("The assistant is still answering the last message.").to_owned());
         }
@@ -529,7 +530,7 @@ impl Assistant {
         }
         self.history = history;
         self.push_message(text, files.iter().map(|f| f.name.clone()).collect());
-        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin: None });
+        self.job = Some(Job { requests: req_rx, events: ev_rx, stop, origin });
         self.stick_to_bottom = true;
         Ok(())
     }
@@ -575,6 +576,21 @@ impl Assistant {
     }
 }
 
+/// Sends a message from the pane. A message that can't start is said as well as shown, since
+/// focus stays in the message box: whether it started.
+fn send_now(app: &mut WordApp, ctx: &egui::Context, text: String) -> bool {
+    let shown = app.assistant.transcript.len();
+    match app.assistant.send(ctx, text, Some(app.session.document_id())) {
+        Ok(()) => true,
+        Err(e) => {
+            if app.assistant.transcript.len() > shown {
+                crate::announce::say(app, e);
+            }
+            false
+        }
+    }
+}
+
 /// `ui.assistant {"value"?: bool}`: shows or hides the AI Assistant pane; no value toggles it.
 pub(crate) fn command(app: &mut WordApp, p: &Json) -> Json {
     let open = p.get("value").and_then(Json::as_bool).unwrap_or(!app.assistant.open);
@@ -608,10 +624,10 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
             }
             let before = app.session.document_id();
             let reply = run_request(app, ctx, &req, job.origin);
-            // A document the request itself switched to (a new or opened one) is where the turn
-            // goes on.
+            // A document the request itself switched to (a new or opened one, or one it brought
+            // to the front, even the one the person already looks at) is where the turn goes on.
             let after = app.session.document_id();
-            if after != before {
+            if after != before || (switches_document(&req) && reply.get("ok") == Some(&Json::Bool(true))) {
                 job.origin = Some(after);
             }
             let _ = req.reply.send(reply);
@@ -655,9 +671,11 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
                     app.assistant.transcript.push(Entry::Notice(e));
                 }
                 if signed_out {
-                    // The pane shows the sign-in form again; the conversation stays.
+                    // The pane shows the sign-in form again; the conversation stays. The sign-in is
+                    // not looked for again until the person signs in: the CLI may still hand out
+                    // the token the API just refused.
                     app.assistant.profile = None;
-                    app.assistant.checked = false;
+                    app.assistant.checked = true;
                 }
                 finished = true;
             }
@@ -672,6 +690,16 @@ pub fn poll(app: &mut WordApp, ctx: &egui::Context) {
 /// One tool call from the model, run like an agent's request: confined to the agent folders,
 /// only the methods the tools stand for, the refused commands refused, and only replies the
 /// window gives at once.
+/// Whether a request is a command that opens a document or brings one to the front: the turn
+/// goes on there.
+fn switches_document(req: &ControlRequest) -> bool {
+    req.method == "engine.execute"
+        && matches!(
+            req.params.get("command").and_then(Json::as_str),
+            Some("file.new" | "file.open" | "file.newFromTemplate" | "view.newWindow" | "view.switchWindows")
+        )
+}
+
 fn run_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest, origin: Option<u64>) -> Json {
     let refuse = |error: String| json!({"ok": false, "error": error});
     if !METHODS.contains(&req.method.as_str()) {
@@ -685,9 +713,11 @@ fn run_request(app: &mut WordApp, ctx: &egui::Context, req: &ControlRequest, ori
     }
     // Reads and edits go to the turn's document, not whichever the person looks at now; a closed
     // one is an error, never another document.
+    // A command that opens or brings a document to the front runs in the window, as the person's
+    // would: addressed to a background document, the window would go back to the one it shows.
     let mut addressed;
     let req = match origin {
-        Some(doc) if req.method != "engine.commands" => {
+        Some(doc) if req.method != "engine.commands" && !switches_document(req) => {
             let mut params = req.params.clone();
             if let Some(o) = params.as_object_mut() {
                 o.insert("doc".into(), json!(doc));
@@ -822,8 +852,8 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
     }
     let area = ui.available_rect_before_wrap();
     if ctx.input(|i| !i.raw.hovered_files.is_empty()) {
-        // While no pointer position comes with the drag, the open pane takes the files.
-        app.assistant.drop_over = Some(ctx.input(|i| i.pointer.latest_pos()).is_none_or(|p| area.contains(p)));
+        // Only a drag seen over the pane is for it: with no pointer position, the files open.
+        app.assistant.drop_over = Some(ctx.input(|i| i.pointer.latest_pos()).is_some_and(|p| area.contains(p)));
         if app.assistant.drop_over == Some(true) {
             ui.painter().rect_stroke(area, 10.0, egui::Stroke::new(2.0, ink.accent), egui::StrokeKind::Inside);
             ui.painter().text(area.center(), egui::Align2::CENTER_CENTER, tl!("Drop files to attach them"), bold(BODY_SIZE), ink.link);
@@ -863,8 +893,8 @@ pub fn pane(app: &mut WordApp, ui: &mut Ui) {
             }
         });
     if let Some(text) = suggestion {
-        // Why it didn't start is shown in the conversation.
-        let _ = app.assistant.send(&ctx, text);
+        // Why it didn't start is shown in the conversation, and said.
+        send_now(app, &ctx, text);
     }
     ui.add_space(6.0);
     composer(app, ui, &ink, &ctx);
@@ -1028,7 +1058,7 @@ fn composer(app: &mut WordApp, ui: &mut Ui, ink: &Ink, ctx: &egui::Context) {
     }
     if send {
         // The draft is cleared only once the message is on its way; otherwise it stays to retry.
-        if app.assistant.send(ctx, app.assistant.draft.clone()).is_ok() {
+        if send_now(app, ctx, app.assistant.draft.clone()) {
             app.assistant.draft.clear();
         }
         app.assistant.focus_draft = true;
@@ -1108,10 +1138,10 @@ fn attachment_chips(app: &mut WordApp, ui: &mut Ui, ink: &Ink) {
 /// Files dropped on the window: while the assistant's pane is open and ready, those dropped on it
 /// are attached to the next message; the others are given back, to open or insert as usual.
 pub(crate) fn take_drops(app: &mut WordApp, files: Vec<DroppedFile>) -> Vec<DroppedFile> {
-    // A drop the window saw no drag for (some platforms report none) goes to the open pane: only
-    // a drag seen elsewhere keeps the files out of it.
+    // Only a drop the window saw dragged over the pane is attached. One it saw no drag for (some
+    // platforms report none) may be meant for the page: it opens, as it did before the pane.
     let over = app.assistant.drop_over.take();
-    if files.is_empty() || !app.assistant.open || !app.assistant.ready() || over == Some(false) {
+    if files.is_empty() || !app.assistant.open || !app.assistant.ready() || over != Some(true) {
         return files;
     }
     let (paths, rest): (Vec<DroppedFile>, Vec<DroppedFile>) = files.into_iter().partition(|f| f.path.is_some() || f.bytes.is_some());
@@ -1159,7 +1189,7 @@ pub fn ask(app: &mut WordApp, ctx: &egui::Context, p: &Json) -> Result<Json, Str
     }
     // This request's files only: none of the pane's attachments, and nothing kept if one fails.
     let attached = files.iter().map(|f| attach::load(std::path::Path::new(f))).collect::<Result<Vec<_>, _>>()?;
-    a.start_turn(ctx, &text, &attached)?;
+    a.start_turn(ctx, &text, &attached, Some(app.session.document_id()))?;
     Ok(json!({"sent": true}))
 }
 
@@ -1909,9 +1939,16 @@ fn cap(mut s: String) -> String {
 fn endpoint(base: &str) -> Result<String, String> {
     let base = base.trim().trim_end_matches('/');
     let lower = base.to_ascii_lowercase();
-    let local = ["http://localhost", "http://127.0.0.1", "http://[::1]"]
-        .iter()
-        .any(|p| lower.strip_prefix(p).is_some_and(|rest| rest.is_empty() || rest.starts_with([':', '/'])));
+    // The host is all up to the path, and only a port may follow it: `user@host` is refused, so
+    // `http://localhost:80@example.com` doesn't pass for this computer.
+    let local = lower.strip_prefix("http://").is_some_and(|rest| {
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+        ["localhost", "127.0.0.1", "[::1]"].iter().any(|host| {
+            authority
+                .strip_prefix(host)
+                .is_some_and(|port| port.is_empty() || port.strip_prefix(':').is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+        })
+    });
     if lower.starts_with("https://") || local {
         Ok(format!("{base}/v1/messages"))
     } else {
@@ -1960,7 +1997,9 @@ fn write_private(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".new");
+    // Named for this process: another instance saving at the same moment has its own file, and
+    // neither moves or removes the other's.
+    name.push(format!(".{}.new", std::process::id()));
     let temp = path.with_file_name(name);
     // A leftover from an interrupted write would keep its own permissions: start afresh.
     match std::fs::remove_file(&temp) {
@@ -2043,6 +2082,14 @@ mod tests {
         assert!(!body_text(&app).contains("Goodbye"), "the document in front is untouched");
         let read = call(&mut app, &requests, "inspect_document", json!({}));
         assert!(read.to_string().contains("Goodbye"), "{read}");
+        // A document the assistant makes comes to the front, and the turn goes on there.
+        let second = app.session.document_id();
+        let made = call(&mut app, &requests, "run_command", json!({"command": "file.new", "params": {}}));
+        assert_eq!(made["ok"], json!(true), "{made}");
+        assert_ne!(app.session.document_id(), second, "the new document is in front");
+        let typed = call(&mut app, &requests, "run_command", json!({"command": "text.insert", "params": {"text": "Fresh"}}));
+        assert_eq!(typed["ok"], json!(true), "{typed}");
+        assert!(body_text(&app).contains("Fresh"), "{}", body_text(&app));
     }
 
     /// A browser sign-in the API refused: the pane offers the sign-in again, and keeps the chat.
@@ -2055,7 +2102,8 @@ mod tests {
         events.send(Event::Finished { history: Vec::new(), error: Some("refused".into()), signed_out: true }).expect("listening");
         poll(&mut app, &crate::test_harness::context());
         assert!(app.assistant.profile.is_none());
-        assert!(!app.assistant.checked, "the sign-in is looked for again");
+        app.assistant.check_sign_in();
+        assert!(app.assistant.check.is_none(), "the refused sign-in isn't taken up again by itself");
         assert!(matches!(app.assistant.transcript.first(), Some(Entry::User(_))));
     }
 
@@ -2091,6 +2139,36 @@ mod tests {
         assert!(app.assistant.history.is_empty());
     }
 
+    /// A drop the window saw no drag over the pane for opens as usual, even with the pane ready;
+    /// one dragged over the pane is attached.
+    #[test]
+    fn only_a_drop_seen_over_the_pane_is_attached() {
+        let (mut app, _requests, _events) = app_with_job();
+        app.assistant.open = true;
+        app.assistant.saved_key = Some("test-key".into());
+        app.assistant.engine = Engine::Api;
+        let dropped = || vec![DroppedFile { name: "notes.txt".into(), path: None, bytes: Some(Arc::from(&b"notes"[..])), handle: None }];
+        assert_eq!(take_drops(&mut app, dropped()).len(), 1, "no drag seen: the file opens");
+        assert!(app.assistant.pending.is_empty());
+        app.assistant.drop_over = Some(true);
+        assert!(take_drops(&mut app, dropped()).is_empty());
+        assert_eq!(app.assistant.pending.len(), 1);
+    }
+
+    /// A message that can't start is said, not only shown: focus stays in the message box.
+    #[test]
+    fn a_message_that_cannot_start_is_said() {
+        let (mut app, _requests, _events) = app_with_job();
+        app.assistant.job = None;
+        app.assistant.saved_key = Some("test-key".into());
+        app.assistant.engine = Engine::Api;
+        app.assistant.history = vec![json!({"role": "user", "content": "x".repeat(MAX_REQUEST)})];
+        app.announcement = None;
+        assert!(!send_now(&mut app, &crate::test_harness::context(), "hi".into()));
+        assert!(app.announcement.is_some(), "the reason is said");
+        assert!(!app.assistant.busy());
+    }
+
     /// Replacing a saved key leaves a file only its owner can read, whatever the old one allowed.
     #[cfg(unix)]
     #[test]
@@ -2117,6 +2195,9 @@ mod tests {
         assert!(endpoint("http://127.0.0.1").is_ok());
         assert!(endpoint("http://example.com").is_err());
         assert!(endpoint("http://localhost.example.com").is_err());
+        assert!(endpoint("http://localhost:80@example.com").is_err());
+        assert!(endpoint("http://127.0.0.1@example.com/").is_err());
+        assert!(endpoint("http://[::1]:8080/proxy").is_ok());
     }
 
     fn body_text(app: &WordApp) -> String {
