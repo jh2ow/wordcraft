@@ -375,6 +375,17 @@ fn services(spool: Spool, intake: FileIntake, nightly: bool) -> Services {
         templates_dir: wordcraft_control_key::settings_dir().map(|d| d.join("Templates")),
         make_default_app,
         intake: Some(intake),
+        pick_attachments: Some(Box::new(|| {
+            rfd::FileDialog::new()
+                .set_title(wordcraft_ui_egui::i18n::t("Attach files"))
+                .add_filter(
+                    wordcraft_ui_egui::i18n::t("Pictures, PDFs, documents and text"),
+                    &["png", "jpg", "jpeg", "gif", "webp", "pdf", "docx", "docm", "doc", "odt", "rtf", "txt", "md", "csv", "html", "json"],
+                )
+                .add_filter(wordcraft_ui_egui::i18n::t("All files"), &["*"])
+                .pick_files()
+                .unwrap_or_default()
+        })),
         ..Default::default()
     }
 }
@@ -636,6 +647,12 @@ fn run_with_visible_root_fallback(
 /// geometry, opens requested documents or the Start screen, starts the control server when
 /// asked, and runs the eframe event loop.
 fn main() -> eframe::Result {
+    // The AI Assistant's bridge (Claude Code starts this same executable as its MCP server): no
+    // window, no log, no launch profile; it only relays tool calls to the window that started the
+    // turn.
+    if std::env::args_os().nth(1).and_then(|a| a.into_string().ok()).as_deref() == Some(wordcraft_ui_egui::assistant::BRIDGE_FLAG) {
+        std::process::exit(wordcraft_ui_egui::assistant::run_bridge());
+    }
     // Windows: the print helper is a copy of this program that runs one job in its own process.
     // It reads only its own job folder, so it runs before the launch profile is parsed: a Nightly
     // wants a profile on every start, and the helper must print without one.
@@ -973,6 +990,8 @@ fn main() -> eframe::Result {
             app.replace_startup_document(doc);
         }
         app.tell_about_font_downloads();
+        // The AI Assistant keeps its API key and model choice beside the other settings.
+        app.assistant.set_settings_dir(wordcraft_control_key::settings_dir().filter(|_| prefs::enabled()));
         if prefs::enabled()
             && let Some(dir) = wordcraft_control_key::settings_dir()
         {
